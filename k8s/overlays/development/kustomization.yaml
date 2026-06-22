@@ -1,0 +1,44 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: dev
+
+resources:
+  - ../../base
+
+namePrefix: dev-
+
+images:
+  - name: app-image
+    newName: ghcr.io/your-org/devops-demo
+    newTag: latest
+
+patches:
+  - target:
+      kind: Deployment
+      name: devops-demo
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: devops-demo
+      spec:
+        replicas: 1
+        template:
+          spec:
+            containers:
+              - name: app
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 64Mi
+                  limits:
+                    cpu: 200m
+                    memory: 128Mi
+
+configMapGenerator:
+  - name: devops-demo-config
+    behavior: merge
+    literals:
+      - environment=development
+      - log_level=DEBUG

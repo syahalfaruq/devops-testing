@@ -1,0 +1,46 @@
+# Default values for devops-demo - Development environment
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/your-org/devops-demo
+  pullPolicy: IfNotPresent
+  tag: "latest"
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: true
+  className: "nginx"
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+  hosts:
+    - host: dev.app.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 128Mi
+  requests:
+    cpu: 50m
+    memory: 64Mi
+
+autoscaling:
+  enabled: false
+
+pdb:
+  enabled: false
+
+env:
+  APP_NAME: devops-demo
+  APP_VERSION: "1.0.0"
+  ENVIRONMENT: development
+  LOG_LEVEL: DEBUG
+  LOG_FORMAT: text
+  PORT: "8080"

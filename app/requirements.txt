@@ -1,0 +1,10 @@
+Flask==3.1.1
+prometheus-client==0.21.1
+gunicorn==23.0.0
+pytest==8.3.5
+pytest-cov==6.0.0
+pytest-xdist==3.6.0
+ruff==0.9.4
+mypy==1.14.1
+bandit==1.8.2
+safety==3.2.14

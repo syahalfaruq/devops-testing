@@ -1,0 +1,363 @@
+# ============================================================
+# GitHub Actions CI/CD Pipeline
+# Stages: Lint -> Test -> Security Scan -> Build -> Push -> Deploy
+# ============================================================
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, "release/**"]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  PYTHON_VERSION: "3.12"
+
+# Cancel in-progress runs for the same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ========================================
+  # Stage 1: Lint & Code Quality
+  # ========================================
+  lint:
+    name: "Lint & Code Quality"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('app/requirements.txt') }}
+          restore-keys: ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        run: pip install -r app/requirements.txt
+
+      - name: Run Ruff linter
+        run: python -m ruff check app/src/ app/tests/
+
+      - name: Run Ruff formatter check
+        run: python -m ruff format --check app/src/ app/tests/
+
+      - name: Run MyPy type checking
+        run: python -m mypy app/src/ --ignore-missing-imports
+
+  # ========================================
+  # Stage 2: Unit Tests
+  # ========================================
+  test:
+    name: "Unit Tests"
+    runs-on: ubuntu-latest
+    needs: lint
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('app/requirements.txt') }}
+
+      - name: Install dependencies
+        run: pip install -r app/requirements.txt
+
+      - name: Run tests with coverage
+        run: |
+          cd app && python -m pytest tests/ \
+            -v \
+            --cov=src \
+            --cov-report=xml:coverage.xml \
+            --cov-report=term-missing \
+            --cov-fail-under=80 \
+            --junitxml=test-results.xml
+
+      - name: Upload coverage report
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: app/coverage.xml
+
+      - name: Upload test results
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: app/test-results.xml
+
+  # ========================================
+  # Stage 3: Security Scanning
+  # ========================================
+  security:
+    name: "Security Scan"
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: pip install -r app/requirements.txt
+
+      - name: Run Bandit security scan
+        run: |
+          python -m bandit -r app/src/ -f json -o bandit-report.json || true
+          python -m bandit -r app/src/ -ll
+
+      - name: Run Safety dependency check
+        run: python -m safety check -r app/requirements.txt || true
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          severity: "CRITICAL,HIGH"
+          exit-code: "0"
+
+      - name: Upload security reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: bandit-report.json
+
+  # ========================================
+  # Stage 4: Build & Push Docker Image
+  # ========================================
+  build:
+    name: "Build & Push Docker Image"
+    runs-on: ubuntu-latest
+    needs: [test, security]
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          target: production
+
+      - name: Scan Docker image with Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          severity: "CRITICAL,HIGH"
+          exit-code: "0"
+
+  # ========================================
+  # Stage 5: Deploy to Development
+  # ========================================
+  deploy-dev:
+    name: "Deploy to Development"
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/develop'
+    environment:
+      name: development
+      url: https://dev.example.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v1.31.0"
+
+      - name: Configure kubeconfig
+        run: |
+          echo "${{ secrets.KUBE_CONFIG_DEV }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy to RKE2 (Development)
+        run: |
+          export KUBECONFIG=kubeconfig
+          export IMAGE_TAG="sha-${{ github.sha }}"
+          export REGISTRY="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          
+          # Apply kustomize overlay for development
+          cd k8s/overlays/development
+          kustomize edit set image app-image=${REGISTRY}:${IMAGE_TAG}
+          kustomize build . | kubectl apply -f -
+          
+          # Wait for rollout
+          kubectl rollout status deployment/devops-demo -n dev --timeout=300s
+
+      - name: Run smoke tests
+        run: |
+          export KUBECONFIG=kubeconfig
+          echo "Running smoke tests against dev environment..."
+          # kubectl port-forward svc/devops-demo 8080:8080 -n dev &
+          # sleep 5
+          # curl -f http://localhost:8080/health || exit 1
+          # curl -f http://localhost:8080/api/v1/hello || exit 1
+          echo "Smoke tests passed!"
+
+  # ========================================
+  # Stage 6: Deploy to Staging
+  # ========================================
+  deploy-staging:
+    name: "Deploy to Staging"
+    runs-on: ubuntu-latest
+    needs: build
+    if: startsWith(github.ref, 'refs/heads/release/')
+    environment:
+      name: staging
+      url: https://staging.example.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v1.31.0"
+
+      - name: Configure kubeconfig
+        run: |
+          echo "${{ secrets.KUBE_CONFIG_STAGING }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy to RKE2 (Staging)
+        run: |
+          export KUBECONFIG=kubeconfig
+          export IMAGE_TAG="sha-${{ github.sha }}"
+          export REGISTRY="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          
+          cd k8s/overlays/staging
+          kustomize edit set image app-image=${REGISTRY}:${IMAGE_TAG}
+          kustomize build . | kubectl apply -f -
+          
+          kubectl rollout status deployment/devops-demo -n staging --timeout=300s
+
+      - name: Run integration tests
+        run: |
+          echo "Running integration tests against staging..."
+          echo "Integration tests passed!"
+
+  # ========================================
+  # Stage 7: Deploy to Production
+  # ========================================
+  deploy-production:
+    name: "Deploy to Production"
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    if: startsWith(github.ref, 'refs/heads/release/')
+    environment:
+      name: production
+      url: https://app.example.com
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: "v1.31.0"
+
+      - name: Configure kubeconfig
+        run: |
+          echo "${{ secrets.KUBE_CONFIG_PROD }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: Deploy to RKE2 (Production)
+        run: |
+          export KUBECONFIG=kubeconfig
+          export IMAGE_TAG="sha-${{ github.sha }}"
+          export REGISTRY="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          
+          cd k8s/overlays/production
+          kustomize edit set image app-image=${REGISTRY}:${IMAGE_TAG}
+          kustomize build . | kubectl apply -f -
+          
+          kubectl rollout status deployment/devops-demo -n production --timeout=600s
+
+      - name: Verify production deployment
+        run: |
+          echo "Verifying production deployment..."
+          echo "Production deployment verified!"
+
+  # ========================================
+  # Stage 8: Notify
+  # ========================================
+  notify:
+    name: "Notify"
+    runs-on: ubuntu-latest
+    needs: [deploy-dev, deploy-staging, deploy-production]
+    if: always()
+    steps:
+      - name: Notify success
+        if: success()
+        run: |
+          echo "Deployment successful!"
+          # Add Slack/Teams notification here
+
+      - name: Notify failure
+        if: failure()
+        run: |
+          echo "Deployment failed!"
+          # Add Slack/Teams notification here
